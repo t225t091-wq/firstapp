@@ -1,1 +1,304 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Camera, Plus, Trash2, ChefHat, Loader2, Utensils, Info, Lightbulb, MessageSquare, RefreshCcw, Sparkles } from 'lucide-react';
 
+// API Configuration
+const apiKey = ""; 
+const MODEL_NAME = "gemini-2.5-flash-preview-09-2025";
+
+const App = () => {
+  const [ingredients, setIngredients] = useState([]);
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [recipe, setRecipe] = useState(null);
+  const [error, setError] = useState(null);
+  const [imagePreview, setImagePreview] = useState(null);
+  const [chatMessage, setChatMessage] = useState('');
+  const [chatResponse, setChatResponse] = useState('');
+  const [isChatLoading, setIsChatLoading] = useState(false);
+  const [substitution, setSubstitution] = useState({ target: '', suggestion: '' });
+  const fileInputRef = useRef(null);
+
+  // Utility: Exponential Backoff for API calls
+  const fetchWithRetry = async (url, options, retries = 5) => {
+    for (let i = 0; i < retries; i++) {
+      try {
+        const response = await fetch(url, options);
+        if (response.ok) return await response.json();
+        if (response.status !== 429 && i === retries - 1) throw new Error("API Request Failed");
+      } catch (err) {
+        if (i === retries - 1) throw err;
+      }
+      await new Promise(res => setTimeout(res, Math.pow(2, i) * 1000));
+    }
+  };
+
+  // 食材追加
+  const addIngredient = (e) => {
+    e.preventDefault();
+    if (input.trim()) {
+      setIngredients([...new Set([...ingredients, input.trim()])]);
+      setInput('');
+    }
+  };
+
+  // 食材削除
+  const removeIngredient = (index) => {
+    setIngredients(ingredients.filter((_, i) => i !== index));
+  };
+
+  // 画像アップロード
+  const handleImageChange = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const base64Data = reader.result.split(',')[1];
+      setImagePreview(reader.result);
+      analyzeImage(base64Data);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Geminiで画像を解析
+  const analyzeImage = async (base64Data) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const prompt = "この画像に写っている食材をすべてリストアップしてください。カンマ区切りの日本語の単語のみで答えてください。";
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/png", data: base64Data } }] }]
+        })
+      });
+      const text = result.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const detected = text.split(/[,、\n]/).map(s => s.trim()).filter(s => s.length > 0);
+      setIngredients(prev => [...new Set([...prev, ...detected])]);
+    } catch (err) {
+      setError("画像の解析に失敗しました。");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // レシピ生成
+  const generateRecipe = async () => {
+    if (ingredients.length === 0) return;
+    setLoading(true);
+    setError(null);
+    setRecipe(null);
+
+    const prompt = `以下の食材を使った美味しい料理のレシピを1つ提案してください。
+    食材: ${ingredients.join(', ')}
+    
+    JSON形式で以下の構造で返してください：
+    {
+      "title": "料理名",
+      "description": "料理の簡単な説明",
+      "ingredients": ["材料1 (分量)", "材料2 (分量)"],
+      "steps": ["手順1", "手順2"],
+      "tips": "美味しく作るコツ",
+      "nutritionAdvice": "栄養アドバイス"
+    }`;
+
+    try {
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+      const recipeData = JSON.parse(result.candidates[0].content.parts[0].text);
+      setRecipe(recipeData);
+    } catch (err) {
+      setError("レシピの生成に失敗しました。");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // 代用食材の提案
+  const suggestSubstitution = async (ing) => {
+    setSubstitution({ target: ing, suggestion: '考え中...' });
+    const prompt = `${ing}の代わりになる料理で使える食材を1つ、その理由と共に短く教えてください。`;
+    try {
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+      });
+      setSubstitution({ target: ing, suggestion: result.candidates[0].content.parts[0].text });
+    } catch (err) {
+      setSubstitution({ target: ing, suggestion: '提案できませんでした' });
+    }
+  };
+
+  // AIシェフに相談
+  const askChef = async () => {
+    if (!chatMessage.trim()) return;
+    setIsChatLoading(true);
+    try {
+      const prompt = `あなたはプロのシェフです。短く答えてください。質問: ${chatMessage}`;
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+      });
+      setChatResponse(result.candidates[0].content.parts[0].text);
+    } catch (err) {
+      setChatResponse("エラーが発生しました");
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-orange-50 p-4 md:p-8 font-sans text-slate-800 pb-24">
+      <div className="max-w-2xl mx-auto">
+        {/* Header */}
+        <header className="text-center mb-8">
+          <div className="inline-block p-3 bg-orange-500 rounded-2xl shadow-lg mb-4">
+            <ChefHat size={40} className="text-white" />
+          </div>
+          <h1 className="text-3xl font-bold text-orange-900">AI冷蔵庫シェフ</h1>
+          <p className="text-orange-700">残り物で最高の献立を提案します</p>
+        </header>
+
+        {/* Input Section */}
+        <div className="bg-white rounded-3xl shadow-xl p-6 mb-8 border border-orange-100">
+          <div className="flex items-center gap-2 mb-4 text-orange-800 font-bold">
+            <Utensils size={20} />
+            <h2>食材リスト</h2>
+          </div>
+
+          <form onSubmit={addIngredient} className="flex gap-2 mb-6">
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="食材を入力..."
+              className="flex-1 px-4 py-3 rounded-2xl border-2 border-orange-50 focus:border-orange-400 focus:outline-none transition-all bg-orange-50/30"
+            />
+            <button type="submit" className="bg-orange-500 hover:bg-orange-600 text-white p-3 rounded-2xl shadow-md">
+              <Plus />
+            </button>
+            <button type="button" onClick={() => fileInputRef.current.click()} className="bg-slate-700 hover:bg-slate-800 text-white p-3 rounded-2xl shadow-md">
+              <Camera />
+            </button>
+            <input type="file" ref={fileInputRef} onChange={handleImageChange} accept="image/*" className="hidden" />
+          </form>
+
+          {ingredients.length > 0 ? (
+            <div className="flex flex-wrap gap-2 mb-6">
+              {ingredients.map((item, index) => (
+                <div key={index} className="bg-orange-100 text-orange-800 px-3 py-2 rounded-xl flex items-center gap-2">
+                  {item}
+                  <div className="flex gap-1">
+                    <button onClick={() => suggestSubstitution(item)} className="hover:text-orange-600">
+                      <RefreshCcw size={14} />
+                    </button>
+                    <button onClick={() => removeIngredient(index)} className="hover:text-red-500">
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-center py-6 text-slate-400 italic">食材を追加してください</div>
+          )}
+
+          {substitution.target && (
+            <div className="mb-6 p-4 bg-blue-50 border border-blue-100 rounded-2xl">
+              <p className="text-xs font-bold text-blue-600 mb-1">{substitution.target}の代用</p>
+              <p className="text-blue-900 text-sm">{substitution.suggestion}</p>
+            </div>
+          )}
+
+          <button
+            onClick={generateRecipe}
+            disabled={loading || ingredients.length === 0}
+            className={`w-full py-4 rounded-2xl font-bold text-xl flex items-center justify-center gap-2 transition-all shadow-lg ${
+              loading || ingredients.length === 0
+                ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                : 'bg-orange-500 text-white hover:bg-orange-600'
+            }`}
+          >
+            {loading ? <Loader2 className="animate-spin" /> : <Sparkles />}
+            {loading ? '考え中...' : 'レシピを生成する'}
+          </button>
+        </div>
+
+        {/* Recipe Display */}
+        {recipe && (
+          <div className="bg-white rounded-3xl shadow-xl overflow-hidden border border-orange-100 mb-8 animate-in fade-in slide-in-from-bottom-4">
+            <div className="bg-orange-500 p-6 text-white">
+              <h2 className="text-2xl font-bold mb-1">{recipe.title}</h2>
+              <p className="opacity-90 italic text-sm">{recipe.description}</p>
+            </div>
+            
+            <div className="p-6">
+              <h3 className="font-bold text-orange-800 mb-2">材料</h3>
+              <ul className="mb-6 grid grid-cols-1 md:grid-cols-2 gap-1">
+                {recipe.ingredients.map((ing, i) => (
+                  <li key={i} className="text-sm text-slate-600">• {ing}</li>
+                ))}
+              </ul>
+
+              <h3 className="font-bold text-orange-800 mb-2">作り方</h3>
+              <ol className="mb-6 space-y-3">
+                {recipe.steps.map((step, i) => (
+                  <li key={i} className="flex gap-3 text-sm text-slate-700 leading-relaxed">
+                    <span className="font-bold text-orange-500">{i + 1}.</span>
+                    {step}
+                  </li>
+                ))}
+              </ol>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-amber-50 p-4 rounded-2xl border border-amber-100 flex gap-2">
+                  <Lightbulb size={18} className="text-amber-500 shrink-0" />
+                  <p className="text-xs text-amber-800 leading-relaxed">{recipe.tips}</p>
+                </div>
+                <div className="bg-emerald-50 p-4 rounded-2xl border border-emerald-100 flex gap-2">
+                  <Info size={18} className="text-emerald-500 shrink-0" />
+                  <p className="text-xs text-emerald-800 leading-relaxed">{recipe.nutritionAdvice}</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* AI Chef Chat */}
+        {recipe && (
+          <div className="bg-slate-800 text-white rounded-3xl p-6 shadow-xl">
+            <div className="flex items-center gap-2 mb-4">
+              <MessageSquare size={20} className="text-orange-400" />
+              <h3 className="font-bold">AIシェフに質問</h3>
+            </div>
+            <div className="flex gap-2 mb-4">
+              <input
+                type="text"
+                value={chatMessage}
+                onChange={(e) => setChatMessage(e.target.value)}
+                placeholder="火加減は？アレンジは？"
+                className="flex-1 bg-slate-700 border-none rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-orange-500"
+              />
+              <button onClick={askChef} className="bg-orange-500 hover:bg-orange-600 px-4 py-2 rounded-xl text-sm font-bold">送信</button>
+            </div>
+            {chatResponse && (
+              <div className="bg-slate-700 p-4 rounded-2xl text-sm leading-relaxed border-l-4 border-orange-500">
+                {chatResponse}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default App;
